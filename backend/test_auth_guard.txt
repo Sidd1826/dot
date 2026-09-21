@@ -1,0 +1,34 @@
+import os, time, jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Flask, Blueprint, g
+os.environ.update(AZURE_TENANT_ID="tid", AZURE_API_CLIENT_ID="cid", ATR_TICK_KEY="k")
+import auth
+key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+class K: pass
+k=K(); k.key=key.public_key()
+class C:
+    def get_signing_key_from_jwt(self,t): return k
+auth._jwks_client = C()
+bp = Blueprint("r", __name__)
+@bp.route("/health")
+def h(): return "ok"
+@bp.route("/x")
+def x(): return g.user
+@bp.route("/atr/schedule/tick", methods=["POST"])
+def t(): return g.user
+auth.install_auth(bp)
+app=Flask(__name__); app.register_blueprint(bp, url_prefix="/api")
+c=app.test_client()
+def tok(**o):
+    now=int(time.time()); p=dict(aud="cid", iss="https://login.microsoftonline.com/tid/v2.0", iat=now, exp=now+600, scp="access_as_user", name="Adarsh M", preferred_username="A@x.com", oid="1"); p.update(o)
+    return jwt.encode(p, key, algorithm="RS256")
+H=lambda t:{"Authorization":"Bearer "+t}
+print(c.get("/api/health").status_code, c.get("/api/x").status_code)
+print(c.get("/api/x",headers=H(tok())).get_json())
+print(c.get("/api/me",headers=H(tok(aud="api://cid", iss="https://sts.windows.net/tid/"))).status_code)
+print(c.get("/api/x",headers=H(tok(aud="other"))).get_json())
+print(c.get("/api/x",headers=H(tok(iss="https://login.microsoftonline.com/evil/v2.0"))).status_code)
+print(c.get("/api/x",headers=H(tok(scp="other"))).status_code)
+print(c.get("/api/x",headers=H(tok(exp=int(time.time())-300))).get_json())
+print(c.post("/api/atr/schedule/tick",headers={"X-Scheduler-Key":"k"}).status_code, c.post("/api/atr/schedule/tick",headers={"X-Scheduler-Key":"bad"}).status_code)
+print(c.options("/api/x").status_code)

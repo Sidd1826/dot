@@ -1,0 +1,40 @@
+import { useState } from "react";
+import { useMsal } from "@azure/msal-react";
+import { InteractionStatus } from "@azure/msal-browser";
+import { Shield, Loader2, LogIn } from "lucide-react";
+import { loginRequest } from "./msalConfig";
+
+export default function LoginScreen() {
+  const { instance, inProgress } = useMsal();
+  const [error, setError] = useState("");
+  const busy = inProgress !== InteractionStatus.None;
+
+  const signIn = async () => {
+    setError("");
+    try { await instance.loginRedirect(loginRequest); }
+    catch (e) { setError(e.message || "Sign in failed. Please try again."); }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+      <div className="bg-white rounded-2xl shadow-lg border border-slate-200 w-full max-w-sm p-8 text-center">
+        <img src="/HSBC_MASTERBRAND_LOGO_RGB.png" alt="HSBC" style={{ height: 52 }} className="mx-auto" />
+        <h1 className="mt-6 text-lg font-bold text-slate-800">DOT Intelligence Platform</h1>
+        <p className="mt-1 text-sm text-slate-500">Sign in with your organisation account to continue.</p>
+
+        <button onClick={signIn} disabled={busy}
+          className="mt-8 w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl
+            text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 transition-all disabled:opacity-50">
+          {busy ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}
+          {busy ? "Signing in…" : "Sign in with Microsoft"}
+        </button>
+
+        {error && <p className="mt-4 text-xs text-rose-600">{error}</p>}
+
+        <div className="mt-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+          <Shield size={13} /> Secured by Microsoft Entra ID
+        </div>
+      </div>
+    </div>
+  );
+}

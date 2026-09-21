@@ -1,0 +1,25 @@
+import { AuthenticatedTemplate, UnauthenticatedTemplate, useMsal } from "@azure/msal-react";
+import { InteractionStatus } from "@azure/msal-browser";
+import { Loader2 } from "lucide-react";
+import HomeScreen from "./HomeScreen";          // adjust path if HomeScreen lives elsewhere
+import LoginScreen from "./auth/LoginScreen";
+
+export default function App() {
+  const { inProgress } = useMsal();
+
+  // Returning from Microsoft's login page — don't flash the login screen.
+  if (inProgress === InteractionStatus.Startup || inProgress === InteractionStatus.HandleRedirect) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-slate-400">
+        <Loader2 className="animate-spin" />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <AuthenticatedTemplate><HomeScreen /></AuthenticatedTemplate>
+      <UnauthenticatedTemplate><LoginScreen /></UnauthenticatedTemplate>
+    </>
+  );
+}

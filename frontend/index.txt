@@ -1,0 +1,17 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { MsalProvider } from "@azure/msal-react";
+import "./index.css";                           // keep whatever CSS import you already have
+import App from "./App";
+import { msalInstance, initMsal } from "./auth/msalConfig";
+
+// MSAL must finish processing the redirect before React renders.
+initMsal().finally(() => {
+  ReactDOM.createRoot(document.getElementById("root")).render(
+    <React.StrictMode>
+      <MsalProvider instance={msalInstance}>
+        <App />
+      </MsalProvider>
+    </React.StrictMode>
+  );
+});

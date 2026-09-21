@@ -1,0 +1,151 @@
+"""
+Microsoft Entra ID (Azure AD) authentication for the DOT API.
+
+The React SPA signs the user in with MSAL (auth code + PKCE) and sends an
+access token for this API as `Authorization: Bearer <token>`. Every request
+to the /api blueprint is checked here before it reaches a route:
+
+  * signature verified against Entra's published signing keys (JWKS)
+  * issuer must be OUR tenant (v1 or v2 token format)
+  * audience must be OUR API app registration
+  * token must carry the delegated scope the SPA asks for (access_as_user)
+  * expiry / not-before enforced (60s clock skew allowed)
+
+Identity is taken ONLY from the verified token — never from the request body.
+The caller is exposed to route code as `flask.g.user`.
+
+Env vars
+  AZURE_TENANT_ID        Directory (tenant) ID
+  AZURE_API_CLIENT_ID    Application (client) ID of the app registration
+  AZURE_API_SCOPE        Scope name exposed by the API   (default access_as_user)
+  ATR_TICK_KEY           Optional shared secret so an external scheduler can
+                         POST /api/atr/schedule/tick with X-Scheduler-Key
+"""
+import hmac
+import os
+
+import jwt
+from flask import g, jsonify, request
+from jwt import PyJWKClient
+
+# Read lazily: app.py calls load_dotenv() after its imports.
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name) or default).strip()
+
+# Endpoints that must work without a user (liveness probes, CORS preflight).
+PUBLIC_PATHS = {"/api/health"}
+TICK_PATH = "/api/atr/schedule/tick"
+
+_jwks_client = None
+
+
+def _config_ok() -> bool:
+    return bool(_env("AZURE_TENANT_ID") and _env("AZURE_API_CLIENT_ID"))
+
+
+def _jwks() -> PyJWKClient:
+    # Keys are cached; PyJWKClient refetches automatically when it sees an
+    # unknown `kid`, so Entra key rotation is handled without a restart.
+    global _jwks_client
+    if _jwks_client is None:
+        tenant = _env("AZURE_TENANT_ID")
+        _jwks_client = PyJWKClient(
+            f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys",
+            cache_jwk_set=True,
+            lifespan=3600,
+            timeout=10,
+        )
+    return _jwks_client
+
+
+class AuthError(Exception):
+    def __init__(self, message: str, status: int = 401):
+        super().__init__(message)
+        self.status = status
+
+
+def validate_token(token: str) -> dict:
+    tenant, client_id = _env("AZURE_TENANT_ID"), _env("AZURE_API_CLIENT_ID")
+    try:
+        signing_key = _jwks().get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            # v2 tokens: aud = client ID. v1 tokens: aud = api://<client ID>
+            audience=[client_id, f"api://{client_id}"],
+            leeway=60,
+            options={"require": ["exp", "iat", "aud", "iss"]},
+        )
+    except jwt.ExpiredSignatureError:
+        raise AuthError("Your session has expired. Please sign in again.")
+    except jwt.PyJWTError as exc:
+        raise AuthError(f"Invalid token: {exc}")
+    except Exception as exc:  # JWKS fetch failure etc.
+        raise AuthError(f"Could not validate token: {exc}", 503)
+
+    # Checked by hand so it works on every PyJWT 2.x (list issuers came late).
+    allowed_issuers = {
+        f"https://login.microsoftonline.com/{tenant}/v2.0",  # v2 token
+        f"https://sts.windows.net/{tenant}/",                # v1 token
+    }
+    if claims.get("iss") not in allowed_issuers or claims.get("tid", tenant) != tenant:
+        raise AuthError("Token was not issued by this organisation's tenant.")
+
+    scopes = (claims.get("scp") or "").split()
+    if _env("AZURE_API_SCOPE", "access_as_user") not in scopes:
+        raise AuthError("Token is missing the required API scope.", 403)
+    return claims
+
+
+def _user_from_claims(claims: dict) -> dict:
+    email = (
+        claims.get("preferred_username")
+        or claims.get("upn")
+        or claims.get("unique_name")
+        or claims.get("email")
+        or ""
+    )
+    return {
+        "oid": claims.get("oid"),
+        "name": claims.get("name") or email,
+        "email": email.lower(),
+        "tenant_id": claims.get("tid"),
+    }
+
+
+def install_auth(blueprint) -> None:
+    """Attach the guard + /me to a blueprint. Call BEFORE app.register_blueprint."""
+
+    @blueprint.before_request
+    def _require_user():
+        if request.method == "OPTIONS" or request.path in PUBLIC_PATHS:
+            return None
+
+        # External scheduler path: shared secret instead of a user token.
+        tick_key = _env("ATR_TICK_KEY")
+        if request.path == TICK_PATH and tick_key:
+            supplied = request.headers.get("X-Scheduler-Key", "")
+            if supplied and hmac.compare_digest(supplied, tick_key):
+                g.user = {"oid": None, "name": "scheduler", "email": "scheduler", "tenant_id": None}
+                return None
+
+        if not _config_ok():
+            # Fail closed: a mis-configured app must never serve data anonymously.
+            return jsonify({"error": "Authentication is not configured on the server."}), 500
+
+        header = request.headers.get("Authorization", "")
+        if not header.lower().startswith("bearer "):
+            return jsonify({"error": "Sign in required."}), 401
+
+        try:
+            claims = validate_token(header.split(" ", 1)[1].strip())
+        except AuthError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+
+        g.user = _user_from_claims(claims)
+        return None
+
+    @blueprint.route("/me", methods=["GET"])
+    def me():
+        return jsonify(g.user), 200

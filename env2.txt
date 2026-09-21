@@ -1,0 +1,6 @@
+# ── Frontend (CRA — baked in at build time) ──
+REACT_APP_AAD_CLIENT_ID=<Application (client) ID>
+REACT_APP_AAD_TENANT_ID=<Directory (tenant) ID>
+REACT_APP_AAD_API_SCOPE=api://<Application (client) ID>/access_as_user
+# Optional; defaults to the page origin
+# REACT_APP_AAD_REDIRECT_URI=https://<your-app>.azurewebsites.net

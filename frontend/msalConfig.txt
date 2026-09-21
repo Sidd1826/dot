@@ -1,0 +1,77 @@
+import {
+  PublicClientApplication,
+  InteractionRequiredAuthError,
+  EventType,
+} from "@azure/msal-browser";
+
+// Values are baked in at `npm run build` time (Create React App).
+const CLIENT_ID = process.env.REACT_APP_AAD_CLIENT_ID;
+const TENANT_ID = process.env.REACT_APP_AAD_TENANT_ID;
+const API_SCOPE =
+  process.env.REACT_APP_AAD_API_SCOPE || `api://${CLIENT_ID}/access_as_user`;
+
+export const loginRequest = { scopes: ["openid", "profile", API_SCOPE] };
+export const apiRequest   = { scopes: [API_SCOPE] };
+
+export const msalInstance = new PublicClientApplication({
+  auth: {
+    clientId: CLIENT_ID,
+    authority: `https://login.microsoftonline.com/${TENANT_ID}`,
+    redirectUri: process.env.REACT_APP_AAD_REDIRECT_URI || window.location.origin,
+    postLogoutRedirectUri: window.location.origin,
+    navigateToLoginRequestUrl: false,
+  },
+  cache: {
+    // Tokens die with the tab — nothing lingers on a shared machine.
+    cacheLocation: "sessionStorage",
+  },
+});
+
+// Keep an "active account" so silent token calls know who to use.
+msalInstance.addEventCallback((event) => {
+  if (
+    (event.eventType === EventType.LOGIN_SUCCESS ||
+      event.eventType === EventType.ACQUIRE_TOKEN_SUCCESS) &&
+    event.payload?.account
+  ) {
+    msalInstance.setActiveAccount(event.payload.account);
+  }
+});
+
+export async function initMsal() {
+  await msalInstance.initialize();
+  const result = await msalInstance.handleRedirectPromise();
+  if (result?.account) msalInstance.setActiveAccount(result.account);
+  if (!msalInstance.getActiveAccount()) {
+    const [first] = msalInstance.getAllAccounts();
+    if (first) msalInstance.setActiveAccount(first);
+  }
+}
+
+// Used by HomeScreen's api helper before every request.
+// Silent refresh first; only fall back to a redirect when Entra insists.
+export async function getAccessToken() {
+  const account = msalInstance.getActiveAccount();
+  if (!account) {
+    await msalInstance.loginRedirect(loginRequest);
+    throw new Error("Redirecting to sign in…");
+  }
+  try {
+    const res = await msalInstance.acquireTokenSilent({ ...apiRequest, account });
+    return res.accessToken;
+  } catch (err) {
+    if (err instanceof InteractionRequiredAuthError) {
+      await msalInstance.acquireTokenRedirect({ ...apiRequest, account });
+      throw new Error("Redirecting to sign in…");
+    }
+    throw err;
+  }
+}
+
+export function signOut() {
+  const account = msalInstance.getActiveAccount();
+  return msalInstance.logoutRedirect({
+    account,
+    postLogoutRedirectUri: window.location.origin,
+  });
+}

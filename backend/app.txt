@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from flask import Flask, send_from_directory
 from flask_cors import CORS
 
+from auth import install_auth
 from routes import routes
 
 load_dotenv()
@@ -13,7 +14,14 @@ def create_app():
     app = Flask(__name__, static_folder="frontend", static_url_path="")
 
     # Enable Cross-Origin Resource Sharing (CORS)
-    CORS(app)
+    CORS(
+        app,
+        origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",")],
+        allow_headers=["Content-Type", "Authorization", "X-Scheduler-Key", "X-PUBLIC-KEY-ID"],
+    )
+
+    # Entra ID guard on every /api route (must be installed before registering)
+    install_auth(routes)
 
     # Register blueprints
     app.register_blueprint(routes, url_prefix="/api")
