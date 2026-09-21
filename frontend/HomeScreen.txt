@@ -73,6 +73,7 @@ const api = {
   fetchReconcileFiles:   (c, d)    => api.get(`/reconcile/files?${qs({ container: c, date: d })}`),
   startReconcile:        (c, d, f) => api.post("/reconcile/start", { container: c, date: d, file_name: f, mob_col: "mob_num" }),
   listReconcileHistory:  ()        => api.get("/reconcile/history"),
+  fetchCustomerDataStatus: ()      => api.get("/reconcile/source-status"),
 
   // Master
   fetchMasterSegments: (type, date) => api.get(`/master/segments?${qs({ type, date })}`),
@@ -91,7 +92,6 @@ const api = {
   fetchNumberHistory: (mob)  => api.get(`/atr/history/${mob}`),
   retryAtr:         (p)      => api.post("/atr/retry", p),
   fetchAtrSchedule: (type)   => api.get(`/atr/schedule?${qs({ type })}`),
-  saveAtrSchedule:  (body)   => api.put("/atr/schedule", body),
   buildAtrReport:   (body)   => api.post("/atr/report", body),
 };
 
@@ -164,6 +164,12 @@ const triggerBlobDownload = (url, filename) => {
   const a = document.createElement("a");
   a.href = url; a.download = filename; a.click();
 };
+
+// A failed job's error is the last traceback line, e.g.
+// "azure_utils.CustomerDataUnavailable: The HSBC customer table ...". The class
+// name means nothing to an operator, so show only the message.
+const cleanJobError = (e) =>
+  String(e || "").replace(/^(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Unavailable): /, "");
 
 // ─────────────────────────────────────────────
 // SHARED UI
@@ -768,6 +774,77 @@ const MasterFilters = ({ module, setModule, date, setDate, segment, setSegment,
   );
 };
 
+// ── HSBC customer data status ────────────────────────────────────────────────
+// Reconciling against an empty mobilecleanup returns "0 matched", which reads as
+// "none of these numbers are HSBC customers" when the real answer is "there was
+// nothing to match against". So the state of the table is shown BEFORE anyone
+// reconciles, and an empty table blocks the button with the reason and a way to
+// re-check. A quiet one-liner when all is well; a red panel only when not.
+const CustomerDataStatus = ({ status, checking, onRecheck, disabled }) => {
+  const recheck = (
+    <button type="button" onClick={onRecheck} disabled={checking || disabled}
+      className="flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg
+        transition-colors disabled:opacity-40 hover:bg-white/70 shrink-0">
+      <RefreshCw size={12} className={checking ? "animate-spin" : ""} />
+      {checking ? "Checking…" : "Check again"}
+    </button>
+  );
+
+  if (!status) {
+    return (
+      <div className="flex items-center gap-2 text-xs text-slate-400 mb-3">
+        <Loader2 size={13} className="animate-spin" /> Checking HSBC customer data…
+      </div>
+    );
+  }
+
+  if (status.ready === false) {
+    return (
+      <div role="alert" className="mb-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-rose-800">
+        <div className="flex items-start gap-3">
+          <AlertCircle size={18} className="shrink-0 mt-0.5 text-rose-500" />
+          <div className="flex-1">
+            <p className="text-sm font-semibold">Customer data isn't available — reconcile is paused</p>
+            <p className="text-xs mt-1 text-rose-700">{status.reason}</p>
+            <p className="text-xs mt-1 text-rose-600">
+              Reconciling now would report every number as unmatched. Wait for the daily
+              customer data load to finish, then check again.
+            </p>
+          </div>
+          {recheck}
+        </div>
+      </div>
+    );
+  }
+
+  if (status.ready === null) {
+    // The check itself failed. Don't block — the server enforces the rule.
+    return (
+      <div className="mb-3 flex items-center justify-between gap-3 text-xs text-amber-700
+        bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+        <span className="flex items-center gap-2">
+          <AlertCircle size={13} /> Couldn't check the customer data ({status.reason}).
+        </span>
+        {recheck}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mb-3 flex items-center justify-between gap-3 text-xs text-slate-500">
+      <span className="flex items-center gap-2 flex-wrap">
+        <Users size={13} className="text-emerald-600" />
+        HSBC customer data:
+        <span className="font-semibold text-slate-700 tabular-nums">
+          {status.exact ? `${fmt(status.rows_with_mobile)} records` : "loaded"}
+        </span>
+        <span className="text-slate-400">· checked {fmtDateTime(status.checked_at)} IST</span>
+      </span>
+      {recheck}
+    </div>
+  );
+};
+
 const ReconcileModule = () => {
   // reconcile a file
   const [container, setContainer]   = useState("mnrl-exports");
@@ -780,6 +857,10 @@ const ReconcileModule = () => {
   const [startingRun, setSR]        = useState(false);
   const [runJob, setRunJob]         = useState(null);
   const [lastRun, setLastRun]       = useState(null);
+  // Is the HSBC customer table (mobilecleanup) loaded? With 0 records every
+  // number "doesn't match" and a reconcile looks like a genuine 0-match result.
+  const [custStatus, setCustStatus] = useState(null);
+  const [checkingCust, setCheckingCust] = useState(false);
 
   // download from master
   const [module, setModule]   = useState("MNRL");
@@ -848,6 +929,20 @@ const ReconcileModule = () => {
     finally { setLM(false); }
   }, []);
 
+  // Returns the status too, so a caller can act on the fresh value directly.
+  // A failed CHECK does not block: the server refuses the run itself anyway.
+  const loadCustStatus = useCallback(async () => {
+    setCheckingCust(true);
+    try {
+      const st = await api.fetchCustomerDataStatus();
+      setCustStatus(st);
+      return st;
+    } catch (e) {
+      setCustStatus({ ready: null, reason: e.message });
+      return null;
+    } finally { setCheckingCust(false); }
+  }, []);
+
   const loadRuns = useCallback(async () => {
     setLR(true);
     try { setRuns(await api.listReconcileHistory()); }
@@ -864,7 +959,7 @@ const ReconcileModule = () => {
     } catch { setPreview(null); }
   }, [module, mDate, segment, recStatus]);
 
-  useEffect(() => { loadFolders(container); loadRuns(); }, []); // eslint-disable-line
+  useEffect(() => { loadFolders(container); loadRuns(); loadCustStatus(); }, []); // eslint-disable-line
   useEffect(() => { if (srcDate) loadSrcFiles(container, srcDate); }, [srcDate]); // eslint-disable-line
   useEffect(() => {
     setMDate("ALL"); setSegment("ALL");
@@ -877,6 +972,13 @@ const ReconcileModule = () => {
     if (!srcFile) { showAlert("warning", "Pick a file to reconcile."); return; }
     setSR(true); setAlert(null); setLastRun(null);
     try {
+      // Re-check at the moment of the click: the daily load may have emptied
+      // the table since the page opened.
+      const st = await loadCustStatus();
+      if (st && st.ready === false) {
+        showAlert("error", `${st.reason} Reconcile was not started.`);
+        return;
+      }
       const job = await api.startReconcile(container, srcDate, srcFile);
       setRunJob(job.job_id);
     } catch (e) { showAlert("error", e.message); }
@@ -914,7 +1016,11 @@ const ReconcileModule = () => {
       }
       showAlert("success", base);
     },
-    onFailed: (e) => { setRunJob(null); showAlert("error", e); },
+    onFailed: (e) => {
+      setRunJob(null);
+      showAlert("error", cleanJobError(e));
+      loadCustStatus();   // if the customer data vanished, the panel shows it now
+    },
   });
 
   const handleDownload = async () => {
@@ -947,6 +1053,7 @@ const ReconcileModule = () => {
 
   const reconciling = startingRun || !!runJob;
   const downloading = startingDl || !!dlJob;
+  const custBlocked = custStatus?.ready === false;
 
   return (
     <div className="space-y-6">
@@ -982,9 +1089,13 @@ const ReconcileModule = () => {
           </div>
         )}
 
+        <CustomerDataStatus status={custStatus} checking={checkingCust}
+          onRecheck={loadCustStatus} disabled={reconciling} />
+
         <PrimaryBtn onClick={handleReconcile} loading={startingRun} Icon={GitMerge}
-          disabled={!srcFile || reconciling}
-          gradient="linear-gradient(135deg, #4f46e5, #6d28d9)" label="Reconcile into master" />
+          disabled={!srcFile || reconciling || custBlocked}
+          gradient="linear-gradient(135deg, #4f46e5, #6d28d9)"
+          label={custBlocked ? "Customer data not loaded" : "Reconcile into master"} />
 
         {runJob && <RunningBanner tone="indigo" title="Matching against HSBC data…"
           subtitle="Writing reconciled numbers to the master table" />}
@@ -1321,46 +1432,58 @@ const DateRangePicker = ({ from, to, onChange, disabled, days }) => {
 };
 
 // ── Schedule strip ───────────────────────────────────────────────────────────
-const ScheduleStrip = ({ schedule, onSave, saving }) => {
+// ── Schedule strip — read only ───────────────────────────────────────────────
+// The cycle is a compliance-governed setting, not an operational one, so this
+// reports what is configured and offers no way to change it. The interval, hour
+// and enabled flag are locked server-side by ATR_SCHEDULE_LOCKED; a UI that
+// appeared to edit them would only produce a 403.
+const ScheduleStrip = ({ schedule }) => {
   if (!schedule) return null;
   const next = schedule.next_run_at ? new Date(schedule.next_run_at) : null;
   const daysAway = next ? Math.max(0, Math.ceil((next - Date.now()) / 86400000)) : null;
 
+  const Fact = ({ label, value }) => (
+    <div className="flex flex-col">
+      <span className="text-xs text-slate-400 uppercase tracking-widest">{label}</span>
+      <span className="text-sm font-semibold text-slate-700 tabular-nums">{value}</span>
+    </div>
+  );
+
   return (
-    <div className="flex flex-wrap items-center gap-3 px-4 py-3 rounded-xl border border-slate-200 bg-slate-50">
-      <CalendarClock size={15} className={schedule.enabled ? "text-emerald-600" : "text-slate-400"} />
-      <div className="flex-1 min-w-[200px]">
-        <p className="text-sm font-semibold text-slate-700">
-          {schedule.enabled
-            ? `Runs automatically every ${schedule.interval_days} days`
-            : "Automatic sending is paused"}
-        </p>
-        <p className="text-xs text-slate-400 mt-0.5">
-          {schedule.enabled && next
-            ? `Next ${fmtDateTime(schedule.next_run_at)}${daysAway !== null ? ` · in ${daysAway} day${daysAway === 1 ? "" : "s"}` : ""}`
-            : "Reports only go when you press Send"}
-        </p>
+    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+        <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+          <CalendarClock size={16}
+            className={schedule.enabled ? "text-emerald-600" : "text-slate-400"} />
+          <div>
+            <p className="text-sm font-semibold text-slate-700">
+              {schedule.enabled
+                ? `Runs automatically every ${schedule.interval_days} days`
+                : "Automatic sending is paused"}
+            </p>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {schedule.enabled && next
+                ? `Next run ${fmtDateTime(schedule.next_run_at)}`
+                  + (daysAway !== null ? ` · in ${daysAway} day${daysAway === 1 ? "" : "s"}` : "")
+                : "Reports only go when you press Send"}
+            </p>
+          </div>
+        </div>
+
+        <Fact label="Every" value={`${schedule.interval_days} days`} />
+        <Fact label="At" value={`${String(schedule.run_at_hour).padStart(2, "0")}:00 IST`} />
+        <Fact label="Last run"
+          value={schedule.last_run_at ? fmtDateTime(schedule.last_run_at) : "—"} />
+        <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
+          schedule.enabled ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600"
+        }`}>
+          {schedule.enabled ? "Active" : "Paused"}
+        </span>
       </div>
-      <select value={schedule.interval_days} disabled={saving || !schedule.enabled}
-        onChange={(e) => onSave({ interval_days: Number(e.target.value) })}
-        className="px-2 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 bg-white disabled:opacity-50">
-        {[7, 14, 21, 30].map((d) => <option key={d} value={d}>every {d} days</option>)}
-      </select>
-      <select value={schedule.run_at_hour} disabled={saving || !schedule.enabled}
-        onChange={(e) => onSave({ run_at_hour: Number(e.target.value) })}
-        className="px-2 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 bg-white disabled:opacity-50">
-        {Array.from({ length: 24 }, (_, h) => (
-          <option key={h} value={h}>at {String(h).padStart(2, "0")}:00</option>
-        ))}
-      </select>
-      <button onClick={() => onSave({ enabled: !schedule.enabled })} disabled={saving}
-        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-          schedule.enabled
-            ? "bg-white border border-slate-300 text-slate-600 hover:bg-slate-100"
-            : "bg-emerald-600 text-white hover:bg-emerald-700"
-        } disabled:opacity-40`}>
-        {schedule.enabled ? "Pause" : "Resume"}
-      </button>
+
+      <p className="text-xs text-slate-400 mt-3 pt-3 border-t border-slate-200">
+        This schedule is fixed and cannot be changed from the application.
+      </p>
     </div>
   );
 };
@@ -1420,6 +1543,85 @@ const ReviewGroup = ({ title, subtitle, rows, module, tone }) => {
 // UI that appears to edit them would only produce a 403. The codes in force are
 // still shown on each review row.
 
+// ── Send confirmation ────────────────────────────────────────────────────────
+// A submission to C-DOT cannot be recalled, so the manual Send asks first and
+// restates exactly what will go. Cancel has focus by default and Escape or a
+// click outside also cancels — the safe choice is always the easy one. The
+// scheduled cycle runs server-side and never passes through this dialog.
+const ConfirmSendDialog = ({ open, module, segment, dateFrom, dateTo,
+                             openCount, clearedCount, total, onCancel, onConfirm }) => {
+  const cancelRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    cancelRef.current?.focus();
+    const onKey = (e) => { if (e.key === "Escape") onCancel(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onCancel]);
+
+  if (!open) return null;
+
+  const Row = ({ label, value }) => (
+    <div className="flex items-center justify-between gap-4 py-1.5">
+      <span className="text-xs text-slate-500">{label}</span>
+      <span className="text-sm font-semibold text-slate-800 tabular-nums text-right">{value}</span>
+    </div>
+  );
+
+  const dates = !dateFrom && !dateTo
+    ? "All dates"
+    : (!dateTo || dateFrom === dateTo)
+      ? fmtDataDate(dateFrom || dateTo)
+      : `${fmtDataDate(dateFrom)} → ${fmtDataDate(dateTo)}`;
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/40 flex items-center justify-center z-50 p-4"
+      onClick={onCancel}>
+      <div role="dialog" aria-modal="true" aria-labelledby="atr-confirm-title"
+        className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="px-6 pt-5 pb-4 border-b border-slate-100 flex items-start gap-3">
+          <div className="w-9 h-9 rounded-xl bg-amber-100 flex items-center justify-center shrink-0">
+            <Send size={17} className="text-amber-700" />
+          </div>
+          <div>
+            <h3 id="atr-confirm-title" className="font-bold text-slate-800">
+              Are you sure you want to send {fmt(total)} report{total === 1 ? "" : "s"}?
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              These go to C-DOT now and can't be recalled once sent.
+            </p>
+          </div>
+        </div>
+
+        <div className="px-6 py-3 divide-y divide-slate-100">
+          <Row label="Source" value={module} />
+          <Row label="Classification" value={SEGMENT_LABEL[segment] || segment} />
+          <Row label="Data dates" value={dates} />
+          <Row label={module === "FRI" ? "Still flagged" : "Still disconnected"} value={fmt(openCount)} />
+          <Row label={module === "FRI" ? "Now compliant" : "Now reactivated"} value={fmt(clearedCount)} />
+        </div>
+
+        <div className="px-6 py-4 bg-slate-50 flex justify-end gap-2">
+          <button ref={cancelRef} type="button" onClick={onCancel}
+            className="px-4 py-2.5 rounded-xl text-sm font-semibold border border-slate-300
+              text-slate-700 bg-white hover:bg-slate-100 transition-colors
+              focus:outline-none focus:ring-2 focus:ring-slate-400">
+            Cancel
+          </button>
+          <button type="button" onClick={onConfirm}
+            className="px-4 py-2.5 rounded-xl text-sm font-semibold text-white shadow-md
+              hover:shadow-lg transition-all focus:outline-none focus:ring-2 focus:ring-amber-500"
+            style={{ background: "linear-gradient(135deg, #d97706, #b45309)" }}>
+            Yes, send
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const ATRModule = () => {
   const [module, setModule]   = useState("FRI");
   const [segment, setSegment] = useState("ALL");
@@ -1432,11 +1634,11 @@ const ATRModule = () => {
   const [preview, setPreview]   = useState(null);
   const [loadingPreview, setLP] = useState(false);
   const [starting, setStarting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [jobId, setJobId]       = useState(null);
   const [lastRun, setLastRun]   = useState(null);
 
   const [schedule, setSchedule]     = useState(null);
-  const [savingSched, setSavingSch] = useState(false);
 
   const [runs, setRuns]         = useState([]);
   const [loadingRuns, setLR]    = useState(true);
@@ -1481,13 +1683,6 @@ const ATRModule = () => {
   useEffect(() => { loadRuns(); }, [loadRuns]);
   useEffect(() => { refreshPreview(); }, [refreshPreview]);
 
-  const handleSaveSchedule = async (patch) => {
-    setSavingSch(true);
-    try { setSchedule((await api.saveAtrSchedule({ type: module, ...patch })).saved); }
-    catch (e) { showAlert("error", e.message); }
-    finally { setSavingSch(false); }
-  };
-
   const handleSend = async () => {
     setStarting(true); setAlert(null); setLastRun(null);
     try {
@@ -1498,6 +1693,8 @@ const ATRModule = () => {
     } catch (e) { showAlert("error", e.message); }
     finally { setStarting(false); }
   };
+
+  const cancelSend = useCallback(() => setConfirmOpen(false), []);
 
   const handleBuildReport = async (runId) => {
     setBuildingRep(true); setAlert(null);
@@ -1548,6 +1745,11 @@ const ATRModule = () => {
   const openRows    = (preview?.breakdown || []).filter((b) => b.case_type === "open");
   const clearedRows = (preview?.breakdown || []).filter((b) => b.case_type === "cleared");
   const total = preview?.total_eligible ?? 0;
+  const sumEligible = (rows) => rows.reduce((n, r) => n + (r.eligible || 0), 0);
+
+  // Manual Send only opens the confirmation; nothing is submitted until "Yes".
+  const askToSend = () => { if (!running && total) setConfirmOpen(true); };
+  const confirmSend = () => { setConfirmOpen(false); handleSend(); };
 
   return (
     <div className="space-y-6">
@@ -1613,7 +1815,7 @@ const ATRModule = () => {
             <RotateCcw size={15} /> Requeue rejected
           </button>
           <div className="md:col-span-2">
-            <PrimaryBtn onClick={handleSend} loading={starting} Icon={Send}
+            <PrimaryBtn onClick={askToSend} loading={starting} Icon={Send}
               disabled={running || !total}
               gradient="linear-gradient(135deg, #d97706, #b45309)"
               label={total ? `Send ${fmt(total)} reports` : "Nothing to send"} />
@@ -1635,8 +1837,13 @@ const ATRModule = () => {
         {alert && <Alert {...alert} onClose={() => setAlert(null)} />}
       </SectionCard>
 
+      <ConfirmSendDialog open={confirmOpen}
+        module={module} segment={segment} dateFrom={dateFrom} dateTo={dateTo}
+        openCount={sumEligible(openRows)} clearedCount={sumEligible(clearedRows)}
+        total={total} onCancel={cancelSend} onConfirm={confirmSend} />
+
       {/* ── Schedule ── */}
-      <ScheduleStrip schedule={schedule} onSave={handleSaveSchedule} saving={savingSched} />
+      <ScheduleStrip schedule={schedule} />
 
       {/* ── Log ── */}
       <SectionCard icon={ListChecks} iconBg="bg-slate-600" title="Submission log"

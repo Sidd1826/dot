@@ -1,0 +1,56 @@
+-- =============================================================================
+-- v3.12 — cleared_feed_date data repair
+--
+-- Pairs with the master_store.py fix. Run ONCE after deploying it; safe to
+-- re-run (every statement is guarded and the second run changes 0 rows).
+--
+--   psql "$AZURE_POSTGRES_DSN" -v ON_ERROR_STOP=1 -f schema_v3_12_cleared_feed_date_fix.sql
+--
+-- 1. A number that was re-opened (reported again after clearing) kept the date
+--    of the file that had cleared it. An open row has no clearance, so it has
+--    no clearance file date either.
+--
+-- 2. A number that arrived ONLY on a reactivation feed was inserted with its
+--    reporting window set to the inner date_of_reactivation, so a 21st file
+--    carrying a 19th reactivation also showed under "Now reactivated" for the
+--    19th. Such rows are moved to their file date. Only rows that provably never
+--    appeared on a disconnection feed are touched: no 'reported' event in
+--    master_history, reported exactly once, window == cleared_on, and the file
+--    date later than cleared_on. Anything ambiguous is left alone.
+--
+-- Nothing here changes status, cleared_on or ATR state, so no number becomes
+-- eligible for a second report.
+-- =============================================================================
+BEGIN;
+
+UPDATE fri_master
+SET cleared_feed_date = NULL, updated_at = NOW()
+WHERE status = 'active' AND cleared_feed_date IS NOT NULL;
+
+UPDATE mnrl_master
+SET cleared_feed_date = NULL, updated_at = NOW()
+WHERE status = 'active' AND cleared_feed_date IS NOT NULL;
+
+UPDATE mnrl_master m
+SET first_reported_on = m.cleared_feed_date,
+    last_reported_on  = m.cleared_feed_date,
+    updated_at        = NOW()
+WHERE m.status = 'cleared'
+  AND m.report_count = 1
+  AND m.cleared_on IS NOT NULL
+  AND m.cleared_feed_date IS NOT NULL
+  AND m.cleared_feed_date > m.cleared_on
+  AND m.first_reported_on = m.cleared_on
+  AND m.last_reported_on  = m.cleared_on
+  AND NOT EXISTS (
+      SELECT 1 FROM master_history h
+      WHERE h.module = 'MNRL' AND h.mobile_no = m.mobile_no
+        AND h.event_type = 'reported'
+  );
+
+COMMIT;
+
+-- Check (run separately): should return 0 rows.
+--   SELECT 'fri' t, COUNT(*) FROM fri_master  WHERE status='active' AND cleared_feed_date IS NOT NULL
+--   UNION ALL
+--   SELECT 'mnrl', COUNT(*) FROM mnrl_master WHERE status='active' AND cleared_feed_date IS NOT NULL;

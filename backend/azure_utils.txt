@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
+import psycopg2
+import psycopg2.errors
 import psycopg2.extras
 import psycopg2.pool
 
@@ -41,6 +43,16 @@ PG_MATCHOFF_TABLE = os.environ.get("PG_MATCHOFF_TABLE", "mobilecleanup")
 PG_MOB_COLUMN = os.environ.get("PG_MOB_COLUMN", "final_mob_num")
 PG_CUSTID_COLUMN = os.environ.get("PG_CUSTID_COLUMN", "cust_id")
 PG_GHO_COLUMN = os.environ.get("PG_GHO_COLUMN", "gho_code")
+
+# Reconcile refuses to run against customer data that is missing. An empty
+# mobilecleanup (a reload in progress, or one that failed after the TRUNCATE)
+# otherwise produced a perfectly normal-looking "0 matched" result, which reads
+# as "none of these numbers are HSBC customers" — the opposite of the truth.
+# Raise the floor above 1 to also catch a partial load.
+RECONCILE_MIN_CUSTOMER_ROWS = max(1, int(os.environ.get("RECONCILE_MIN_CUSTOMER_ROWS", "1")))
+# An exact COUNT(*) on a very large table is capped; past this the check falls
+# back to "is there at least one usable row", which is all the gate needs.
+CUSTOMER_COUNT_TIMEOUT_MS = int(os.environ.get("CUSTOMER_COUNT_TIMEOUT_MS", "15000"))
 
 # Matchoff tuning
 SQL_CHUNK_SIZE = int(os.environ.get("MATCHOFF_SQL_CHUNK", "1000"))
@@ -599,6 +611,97 @@ def _resolve_fetch_columns(force: bool = False) -> list[str]:
     return active
 
 
+class CustomerDataUnavailable(RuntimeError):
+    """mobilecleanup is empty or unusable, so a reconcile would be meaningless."""
+
+
+def mobilecleanup_status() -> dict:
+    """Is the HSBC customer table fit to reconcile against?
+
+    Counts all rows and the rows that actually carry a mobile number: a load
+    that wrote rows with a blank mobile column matches nothing just as surely
+    as an empty table does. Never raises for an empty table — it reports it —
+    so the UI can show the state before anyone presses Reconcile.
+    """
+    checked_at = datetime.now(timezone.utc).isoformat()
+    base = {
+        "table": PG_MATCHOFF_TABLE,
+        "min_rows": RECONCILE_MIN_CUSTOMER_ROWS,
+        "checked_at": checked_at,
+    }
+    try:
+        _resolve_fetch_columns(force=True)
+    except Exception as exc:
+        return {**base, "ready": False, "total_rows": None, "rows_with_mobile": None,
+                "exact": False, "reason": str(exc)}
+
+    has_mobile = f"NULLIF(BTRIM({PG_MOB_COLUMN}::text), '') IS NOT NULL"
+    total = with_mobile = None
+    exact = True
+
+    conn = _pg_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = %s", (str(CUSTOMER_COUNT_TIMEOUT_MS),))
+            try:
+                cur.execute(
+                    f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {has_mobile}) "
+                    f"FROM {PG_MATCHOFF_TABLE}"
+                )
+                total, with_mobile = (int(v) for v in cur.fetchone())
+            except psycopg2.errors.QueryCanceled:
+                # Too big to count inside the budget. Existence is enough to
+                # decide whether reconciling makes sense.
+                conn.rollback()
+                exact = False
+                cur.execute(
+                    f"SELECT EXISTS (SELECT 1 FROM {PG_MATCHOFF_TABLE} WHERE {has_mobile})"
+                )
+                with_mobile = RECONCILE_MIN_CUSTOMER_ROWS if cur.fetchone()[0] else 0
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        _put_conn(conn)
+
+    if total == 0:
+        reason = (
+            f"The HSBC customer table ({PG_MATCHOFF_TABLE}) has 0 records. It is "
+            f"probably being reloaded, or the last load failed."
+        )
+    elif not with_mobile:
+        reason = (
+            f"The HSBC customer table ({PG_MATCHOFF_TABLE}) has {total:,} records "
+            f"but none of them has a mobile number in '{PG_MOB_COLUMN}'."
+        )
+    elif exact and with_mobile < RECONCILE_MIN_CUSTOMER_ROWS:
+        reason = (
+            f"The HSBC customer table ({PG_MATCHOFF_TABLE}) has only {with_mobile:,} "
+            f"records with a mobile number; at least {RECONCILE_MIN_CUSTOMER_ROWS:,} "
+            f"are expected. The load looks incomplete."
+        )
+    else:
+        reason = None
+
+    return {**base, "ready": reason is None, "total_rows": total,
+            "rows_with_mobile": with_mobile, "exact": exact, "reason": reason}
+
+
+def ensure_customer_data_ready() -> dict:
+    """Stop a reconcile before it reads the file or touches the master."""
+    status = mobilecleanup_status()
+    if not status["ready"]:
+        raise CustomerDataUnavailable(
+            f"{status['reason']} Reconciliation was stopped and nothing was changed. "
+            f"Try again once the customer data has loaded."
+        )
+    return status
+
+
 def gho_column_available() -> bool:
     try:
         return PG_GHO_COLUMN in _resolve_fetch_columns()
@@ -1049,6 +1152,16 @@ def run_matchoff(
     module = _module_for_container(source_container)
     is_fri = module == "FRI"
 
+    # FIRST, before the file is read or anything is written (master, ledger,
+    # history): with no customer data every number "doesn't match", and the run
+    # would finish looking like a normal zero-match result.
+    customer_data = ensure_customer_data_ready()
+    print(
+        f"[RECONCILE] {PG_MATCHOFF_TABLE}: "
+        + (f"{customer_data['rows_with_mobile']:,} records with a mobile number"
+           if customer_data["exact"] else "has data (too large to count quickly)")
+    )
+
     print(f"[RECONCILE] Reading {source_container}/{date_folder}/{file_name}")
     input_rows, headers = read_excel_from_blob(source_container, date_folder, file_name)
     print(f"[RECONCILE] {len(input_rows):,} rows, columns: {headers}")
@@ -1181,7 +1294,9 @@ def run_matchoff(
         message = (
             f"None of the {len(eligible_rows):,} numbers belong to an HSBC "
             f"customer, so nothing was added to the master. The file and the "
-            f"lookup both worked."
+            f"lookup both worked"
+            + (f" — checked against {customer_data['rows_with_mobile']:,} customer records."
+               if customer_data["exact"] else ".")
             + (f" {cleared:,} compliant number(s) were still cleared." if cleared else "")
         )
     elif is_clear_feed and matched_count == 0:
@@ -1211,6 +1326,7 @@ def run_matchoff(
         "sas_url": sas_url,
         "run_date": run_date,
         "master": master,
+        "customer_rows": customer_data["rows_with_mobile"] if customer_data["exact"] else None,
     }
 
 

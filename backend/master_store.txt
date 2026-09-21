@@ -206,7 +206,9 @@ def _export_select(module: str) -> list[tuple[str, str]]:
         ("cleared_on", "cleared_on"),
         ("cleared_feed_date", "cleared_feed_date"),
         (_current_status_sql(module), "current_status"),
-        ("(cleared_on - first_reported_on)", "days_to_clear"),
+        # Clamped: a reactivation dated before the file that first carried the
+        # number would otherwise read as a negative number of days.
+        ("GREATEST(cleared_on - first_reported_on, 0)", "days_to_clear"),
         ("report_count", "report_count"),
     ]
 
@@ -422,7 +424,15 @@ def segment_for(gho_code: Any) -> str:
 
 
 # ── SQL BUILDERS ─────────────────────────────────────────────────────────────
-_FRESHER = "(m.cleared_on IS NULL OR EXCLUDED.last_reported_on > m.cleared_on)"
+# A Normal / flagged sighting re-opens a cleared number only when the FILE that
+# reported it is newer than the FILE that cleared it. Comparing against the
+# inner cleared_on (date_of_reactivation) let a 20th disconnection file, processed
+# after a 21st reactivation file carrying a 19th reactivation, wrongly re-open
+# the number. COALESCE covers rows written before cleared_feed_date existed.
+_CLEARED_FILE_DATE = "COALESCE(m.cleared_feed_date, m.cleared_on)"
+_FRESHER = (
+    f"({_CLEARED_FILE_DATE} IS NULL OR EXCLUDED.last_reported_on > {_CLEARED_FILE_DATE})"
+)
 _UPSERT_CACHE: dict[str, tuple[str, str]] = {}
 
 
@@ -467,6 +477,9 @@ ON CONFLICT (mobile_no) DO UPDATE SET
     clear_reason = CASE WHEN {_FRESHER} THEN NULL     ELSE m.clear_reason END,
     cleared_at   = CASE WHEN {_FRESHER} THEN NULL     ELSE m.cleared_at END,
     cleared_on   = CASE WHEN {_FRESHER} THEN NULL     ELSE m.cleared_on END,
+    -- a re-opened number no longer belongs to the date its clearance was filed
+    -- under; leaving this set kept stale dates in the filter and freshness checks
+    cleared_feed_date = CASE WHEN {_FRESHER} THEN NULL ELSE m.cleared_feed_date END,
 
     -- Deliberately NOT resetting atr_status here. Whether a fresh report is
     -- owed is decided by the state fingerprint, so a number re-reported with an
@@ -491,6 +504,18 @@ RETURNING (xmax::text::bigint = 0) AS was_insert
     return sql, template
 
 
+# The unmatched clear path (number already in the master, no longer in
+# mobilecleanup) follows exactly the same rule as _FRESHER_CLEAR, judged on the
+# FILE date. It used to compare inner clearance dates, so a 21st file repeating a
+# 19th reactivation left the number filed under the 20th on this path while the
+# matched path moved it to the 21st.
+_CLEAR_PATH_FRESH = (
+    "(COALESCE(m.cleared_feed_date, m.cleared_on) IS NULL"
+    "   OR v.feed_date >= COALESCE(m.cleared_feed_date, m.cleared_on))\n"
+    "  AND (m.status = 'cleared' OR v.feed_date >= m.last_reported_on)"
+)
+
+
 def _clear_sql(module: str) -> tuple[str, str]:
     table = _TABLES[module]
     reason = _CLEAR_REASON[module]
@@ -505,10 +530,11 @@ SET status            = 'cleared',
     cleared_feed_date = v.feed_date,
     cleared_at        = NOW(),
     reactivation_id   = COALESCE(v.reactivation_id, m.reactivation_id),
+    atr_status        = CASE WHEN m.atr_status = 'sending' THEN m.atr_status ELSE 'pending' END,
     updated_at        = NOW()
 FROM (VALUES %s) AS v(mobile_no, clear_date, feed_date, reactivation_id)
 WHERE m.mobile_no = v.mobile_no
-  AND (m.cleared_on IS NULL OR v.clear_date > m.cleared_on)
+  AND {_CLEAR_PATH_FRESH}
 RETURNING m.mobile_no
 """,
             "(%s, %s::date, %s::date, %s)",
@@ -522,10 +548,11 @@ SET status            = 'cleared',
     cleared_on        = v.clear_date,
     cleared_feed_date = v.feed_date,
     cleared_at        = NOW(),
+    atr_status        = CASE WHEN m.atr_status = 'sending' THEN m.atr_status ELSE 'pending' END,
     updated_at        = NOW()
 FROM (VALUES %s) AS v(mobile_no, clear_date, feed_date)
 WHERE m.mobile_no = v.mobile_no
-  AND (m.cleared_on IS NULL OR v.clear_date > m.cleared_on)
+  AND {_CLEAR_PATH_FRESH}
 RETURNING m.mobile_no
 """,
         "(%s, %s::date, %s::date)",
@@ -636,10 +663,14 @@ def _upsert(module: str, rows: list[tuple]) -> dict:
     return {"received": len(rows), "inserted": inserted, "updated": len(result) - inserted}
 
 
-# A clearance is newer when the FILE that carried it is newer.
+# A clearance is newer when the FILE that carried it is newer — newer than the
+# file behind any earlier clearance AND, for a number that is currently open, not
+# older than the file that last reported it. Without the second half an old
+# reactivation file replayed after a fresh disconnection silently re-cleared it.
 _FRESHER_CLEAR = (
-    "(COALESCE(m.cleared_feed_date, m.cleared_on) IS NULL "
-    " OR EXCLUDED.cleared_feed_date >= COALESCE(m.cleared_feed_date, m.cleared_on))"
+    "((COALESCE(m.cleared_feed_date, m.cleared_on) IS NULL "
+    "  OR EXCLUDED.cleared_feed_date >= COALESCE(m.cleared_feed_date, m.cleared_on))"
+    " AND (m.status = 'cleared' OR EXCLUDED.cleared_feed_date >= m.last_reported_on))"
 )
 
 _CLEARED_UPSERT_CACHE: dict[str, tuple[str, str]] = {}
@@ -669,7 +700,10 @@ def _cleared_upsert_sql(module: str) -> tuple[str, str]:
 
     extra_col = ", reactivation_id" if module == MODULE_MNRL else ""
     extra_val = ", %s" if module == MODULE_MNRL else ""
-    extra_upd = ("\n    reactivation_id = COALESCE(EXCLUDED.reactivation_id, m.reactivation_id),"
+    # An older file must not overwrite the reason a newer one recorded.
+    extra_upd = ("\n    reactivation_id = CASE WHEN " + _FRESHER_CLEAR
+                 + " THEN COALESCE(EXCLUDED.reactivation_id, m.reactivation_id)"
+                 " ELSE m.reactivation_id END,"
                  if module == MODULE_MNRL else "")
 
     cols = (["mobile_no", "cust_id", "gho_code", "segment"] + CUSTOMER_COLS
@@ -715,7 +749,10 @@ ON CONFLICT (mobile_no) DO UPDATE SET
     -- Clearing is itself reportable: C-DOT is told the number is now compliant,
     -- with a different action code. So the row goes back in the queue rather
     -- than being written off as 'not_required'.
-    atr_status   = 'pending',
+    -- Only when the clearance actually applies, and never under a live claim:
+    -- flipping a 'sending' row back to 'pending' let a second run claim it.
+    atr_status   = CASE WHEN m.atr_status = 'sending' THEN m.atr_status
+                        WHEN {_FRESHER_CLEAR} THEN 'pending' ELSE m.atr_status END,
     first_reported_on = LEAST(m.first_reported_on, EXCLUDED.first_reported_on),
     -- last_reported_on is deliberately NOT advanced. It means "the last date
     -- this number appeared on the risk/revocation feed", and a clearance is not
@@ -775,17 +812,30 @@ def _retract(module: str, mobiles: list[str], feed_date: date, source_file) -> d
 
     table = _TABLES[module]
     with _cursor() as cur:
+        # Rows that exist only because of this feed date. A reactivation-only
+        # row is created with first_reported_on = the file date, so it is
+        # caught here too. A row since cleared by a DIFFERENT file is kept: its
+        # later clearance is real and must not be deleted with this date.
         cur.execute(
             f"""DELETE FROM {table}
-                WHERE mobile_no = ANY(%s) AND first_reported_on = %s AND report_count = 1""",
-            (mobiles, feed_date),
+                WHERE mobile_no = ANY(%s) AND first_reported_on = %s AND report_count = 1
+                  AND (status = 'active'
+                       OR COALESCE(cleared_feed_date, cleared_on) = %s)""",
+            (mobiles, feed_date, feed_date),
         )
         deleted = cur.rowcount
+        # Undo a clearance this feed date applied. Matched on the FILE date: for
+        # MNRL cleared_on is the inner date_of_reactivation (often a day or two
+        # earlier), so matching on it never found the row and the veto did nothing.
         cur.execute(
             f"""UPDATE {table}
                 SET status = 'active', clear_reason = NULL, cleared_on = NULL,
-                    cleared_at = NULL, updated_at = NOW()
-                WHERE mobile_no = ANY(%s) AND cleared_on = %s""",
+                    cleared_feed_date = NULL, cleared_at = NULL,
+                    atr_status = CASE WHEN atr_status = 'sending' THEN atr_status
+                                      ELSE 'pending' END,
+                    updated_at = NOW()
+                WHERE mobile_no = ANY(%s) AND status = 'cleared'
+                  AND COALESCE(cleared_feed_date, cleared_on) = %s""",
             (mobiles, feed_date),
         )
         uncleared = cur.rowcount
@@ -984,7 +1034,9 @@ def ingest_fri_reconciled(
             _payload(record) if record else None,
             # cleared_on = the real date, cleared_feed_date = the file's date.
             # For FRI they are the same; the feed carries no separate date.
-            clear_date, fdate, clear_date, clear_date,
+            # first/last_reported_on (used only when the row is NEW) are the file
+            # date, so a number that arrives already cleared belongs to that day.
+            clear_date, fdate, fdate, fdate,
         ))
         cleared_history.append((
             MODULE_FRI, mobile, _txt(hsbc.get(cust_id_key), 100), segment_for(gho),
@@ -1100,7 +1152,14 @@ def ingest_mnrl_reconciled(
                 # date_of_reactivation can precede the file that reports it — a
                 # 31 Aug file routinely carries 29/30 Aug reactivations. Both
                 # are kept; the file date is what the platform filters on.
-                clear_date, fdate, clear_date, clear_date,
+                #   cleared_on        = date_of_reactivation (business truth)
+                #   cleared_feed_date = the file date        (processing truth)
+                #   first/last_reported_on = the file date too. They are only
+                #   used when this INSERTS a number never seen before; on an
+                #   existing row the upsert keeps its real reporting window.
+                #   Setting them to the inner date made a 21st file's numbers
+                #   also appear under "Now reactivated" for the 19th and 20th.
+                clear_date, fdate, fdate, fdate,
                 react_id,
             ))
         cleared_stats = _upsert_cleared(MODULE_MNRL, _dedupe_rows(cleared_rows),
