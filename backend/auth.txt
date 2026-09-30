@@ -1,0 +1,400 @@
+"""Microsoft Entra ID (Azure AD) sign-in for the DOT Intelligence Platform.
+
+The UI is entirely React. This module is the secure half of sign-in: it talks
+to Microsoft, checks group membership and owns the session. It renders no HTML;
+every page (Login, Access denied, Home) is a React route.
+
+Flow
+----
+1. React loads and calls GET /api/auth/status.
+     not signed in -> React shows /login
+2. The "Sign in with Microsoft" button navigates to /auth/signin (this module),
+   which starts the OAuth 2.0 authorization-code flow with PKCE.
+3. Microsoft redirects back to /auth/callback. The code is exchanged for tokens
+   and MSAL validates the id_token (signature, issuer, audience, nonce).
+4. Group check: is the user a member (direct OR nested) of AAD_ALLOWED_GROUP_IDS?
+     - fast path: the id_token `groups` claim, if the app registration emits it
+     - otherwise: Microsoft Graph POST /me/checkMemberGroups (needs only User.Read).
+       This also covers "group overage": users in >200 groups get no `groups`
+       claim at all, which is common in large tenants.
+5. Member      -> session created, browser redirected to the React home page
+   Not member  -> NO session; redirected to the React /access-denied page
+   Can't tell  -> (Graph unreachable) fail CLOSED: /access-denied?reason=unverified
+6. Every /api/* route requires the session (401 JSON otherwise), and React sends
+   the user back to /login on a 401.
+
+Why a server-side session rather than MSAL.js in the browser
+------------------------------------------------------------
+* Tokens never reach the browser; nothing for an XSS bug to steal.
+* The group check runs on the server, where the user cannot tamper with it.
+* The API needs no JWT/JWKS plumbing: one signed, HttpOnly, Secure cookie.
+
+Page shells and JS/CSS bundles are public on purpose: they contain no data, and
+the Login page itself has to load before anyone is signed in. All data lives
+behind /api, and /api is locked.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+import os
+import secrets
+from urllib.parse import urlencode, urlparse
+
+from flask import Blueprint, jsonify, redirect, request, send_from_directory, session, url_for
+import msal
+import requests
+
+# ── CONFIG ───────────────────────────────────────────────────────────────────
+# AAD_*-prefixed on purpose: the existing client_id / client_secret / tenant_id
+# settings belong to the Dataverse/DB proxy integration.
+AAD_TENANT_ID = os.environ.get("AAD_TENANT_ID", "").strip()
+AAD_CLIENT_ID = os.environ.get("AAD_CLIENT_ID", "").strip()
+AAD_CLIENT_SECRET = os.environ.get("AAD_CLIENT_SECRET", "").strip()
+
+# Comma-separated Object IDs of the allowed security groups (max 20).
+AAD_ALLOWED_GROUP_IDS = [
+    g.strip().lower()
+    for g in os.environ.get("AAD_ALLOWED_GROUP_IDS", "").split(",")
+    if g.strip()
+]
+
+# Exact callback URL registered on the app registration:
+#   https://<your-app>.azurewebsites.net/auth/callback
+AAD_REDIRECT_URI = os.environ.get("AAD_REDIRECT_URI", "").strip()
+
+# Where the React app lives. Empty = same origin as this API (production, where
+# Flask serves the React build). For local dev with `npm start`, set it to
+# http://localhost:3000 so the callback returns to the dev server.
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "").strip().rstrip("/")
+
+AAD_SESSION_HOURS = float(os.environ.get("AAD_SESSION_HOURS", "8"))
+AAD_GRAPH_TIMEOUT = float(os.environ.get("AAD_GRAPH_TIMEOUT", "10"))
+
+# Lets an external scheduler call POST /api/atr/schedule/tick without a user
+# session, by sending header X-Scheduler-Key. Empty = disabled.
+ATR_TICK_SECRET = os.environ.get("ATR_TICK_SECRET", "").strip()
+
+AUTHORITY = f"https://login.microsoftonline.com/{AAD_TENANT_ID}"
+SCOPES = ["User.Read"]  # enough for sign-in and /me/checkMemberGroups
+GRAPH_CHECK_MEMBER_GROUPS = "https://graph.microsoft.com/v1.0/me/checkMemberGroups"
+
+# /api routes reachable without a session. Everything else under /api is locked.
+PUBLIC_API_PATHS = {"/api/health", "/api/auth/status"}
+
+# React routes (see App.jsx). Used for the SPA fallback and for ?next= checks.
+LOGIN_ROUTE = "/login"
+DENIED_ROUTE = "/access-denied"
+
+auth_bp = Blueprint("auth", __name__)
+
+
+# ── STARTUP CHECK ────────────────────────────────────────────────────────────
+def validate_config() -> None:
+    """Refuse to boot half-configured: an app nobody can log in to is bad, one
+    that lets everybody in is worse."""
+    missing = [
+        name for name, value in (
+            ("AAD_TENANT_ID", AAD_TENANT_ID),
+            ("AAD_CLIENT_ID", AAD_CLIENT_ID),
+            ("AAD_CLIENT_SECRET", AAD_CLIENT_SECRET),
+            ("AAD_ALLOWED_GROUP_IDS", AAD_ALLOWED_GROUP_IDS),
+        ) if not value
+    ]
+    if missing:
+        raise RuntimeError(
+            "Azure AD sign-in is not configured. Missing app setting(s): " + ", ".join(missing)
+        )
+    if len(AAD_ALLOWED_GROUP_IDS) > 20:
+        raise RuntimeError("AAD_ALLOWED_GROUP_IDS supports at most 20 groups.")
+
+
+# ── HELPERS ──────────────────────────────────────────────────────────────────
+@lru_cache(maxsize=1)
+def _msal_app() -> msal.ConfidentialClientApplication:
+    return msal.ConfidentialClientApplication(
+        client_id=AAD_CLIENT_ID,
+        client_credential=AAD_CLIENT_SECRET,
+        authority=AUTHORITY,
+    )
+
+
+def _redirect_uri() -> str:
+    return AAD_REDIRECT_URI or url_for("auth.callback", _external=True)
+
+
+def _frontend(path: str, **params) -> str:
+    """Absolute or relative URL of a React route."""
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    return f"{FRONTEND_URL}{path}" + (f"?{query}" if query else "")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _log(event: str, **fields) -> None:
+    details = " ".join(f"{k}={v!r}" for k, v in fields.items())
+    print(f"[AUTH] {event} {details}")
+
+
+def current_user() -> dict | None:
+    """Signed-in, group-verified user, or None. Expired sessions are cleared."""
+    user = session.get("user")
+    if not user:
+        return None
+    try:
+        expires = datetime.fromisoformat(user["expires_at"])
+    except (KeyError, ValueError):
+        session.clear()
+        return None
+    if _now() >= expires:
+        session.clear()
+        return None
+    return user
+
+
+def current_user_email() -> str | None:
+    user = current_user()
+    return user.get("email") if user else None
+
+
+def _safe_next(target: str | None) -> str:
+    """Same-site relative paths only, so ?next= can't redirect off-site."""
+    if not target:
+        return "/"
+    parsed = urlparse(target)
+    if parsed.scheme or parsed.netloc or not target.startswith("/") or target.startswith("//") \
+            or "\\" in target:
+        return "/"
+    if target.startswith((LOGIN_ROUTE, DENIED_ROUTE, "/auth/", "/api/")):
+        return "/"
+    return target
+
+
+def _claims_email(claims: dict) -> str:
+    return (claims.get("preferred_username") or claims.get("email") or claims.get("upn") or "").lower()
+
+
+# ── GROUP CHECK ──────────────────────────────────────────────────────────────
+class MembershipCheckError(Exception):
+    """Membership could not be determined (as opposed to 'not a member')."""
+
+
+def _is_member(id_claims: dict, access_token: str | None) -> bool:
+    allowed = set(AAD_ALLOWED_GROUP_IDS)
+
+    token_groups = id_claims.get("groups")
+    if isinstance(token_groups, list) and allowed & {str(g).lower() for g in token_groups}:
+        return True
+
+    # No claim, overage, or claim without our group: Graph decides (and resolves
+    # nested groups, which the claim may not).
+    if not access_token:
+        raise MembershipCheckError("No Graph access token was returned by sign-in.")
+    try:
+        resp = requests.post(
+            GRAPH_CHECK_MEMBER_GROUPS,
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"groupIds": list(allowed)},
+            timeout=AAD_GRAPH_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise MembershipCheckError(f"Microsoft Graph unreachable: {exc}") from exc
+    if resp.status_code != 200:
+        raise MembershipCheckError(f"Microsoft Graph returned {resp.status_code}: {resp.text[:300]}")
+    found = {str(g).lower() for g in resp.json().get("value", [])}
+    return bool(allowed & found)
+
+
+# ── GUARD ────────────────────────────────────────────────────────────────────
+def require_login():
+    """App-wide before_request. Locks every /api route except the public ones."""
+    if request.method == "OPTIONS":
+        return None
+
+    path = request.path
+    if not path.startswith("/api/") or path in PUBLIC_API_PATHS:
+        return None  # React pages, bundles, /auth/* handshake
+
+    if (
+        path == "/api/atr/schedule/tick"
+        and ATR_TICK_SECRET
+        and secrets.compare_digest(request.headers.get("X-Scheduler-Key", ""), ATR_TICK_SECRET)
+    ):
+        return None
+
+    if current_user():
+        return None
+
+    return jsonify({"error": "Your session has expired. Please sign in again.",
+                    "code": "unauthenticated"}), 401
+
+
+def init_auth(app) -> None:
+    """Call from create_app() before any other blueprint is registered."""
+    validate_config()
+
+    secret = os.environ.get("FLASK_SECRET_KEY", "").strip()
+    if len(secret) < 32:
+        raise RuntimeError(
+            "FLASK_SECRET_KEY must be a random value of at least 32 characters, "
+            "identical on every instance."
+        )
+    app.config.update(
+        SECRET_KEY=secret,
+        SESSION_COOKIE_NAME="dot_session",
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "1") != "0",
+        # Lax: the callback is a top-level redirect from Microsoft and must carry
+        # the cookie holding the flow state.
+        SESSION_COOKIE_SAMESITE="Lax",
+        PERMANENT_SESSION_LIFETIME=timedelta(hours=AAD_SESSION_HOURS),
+    )
+
+    app.register_blueprint(auth_bp)
+    app.before_request(require_login)
+
+    # SPA fallback: /login, /access-denied and any other React route are not
+    # files on disk, so Flask would 404. Serve index.html and let React Router
+    # render the page. API and handshake paths keep their real 404.
+    @app.errorhandler(404)
+    def _spa_fallback(err):
+        path = request.path
+        if request.method == "GET" and not path.startswith(("/api/", "/auth/")) \
+                and "." not in path.rsplit("/", 1)[-1]:
+            return send_from_directory(app.static_folder, "index.html")
+        if path.startswith("/api/"):
+            return jsonify({"error": "Not found"}), 404
+        return err
+
+    @app.after_request
+    def _no_store(resp):
+        # Never cache the React shell or auth responses: a cached index.html or
+        # status could show a stale signed-in state after sign-out.
+        ctype = resp.headers.get("Content-Type", "")
+        if request.path.startswith(("/auth/", "/api/auth/")) or ctype.startswith("text/html"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+
+# ── ROUTES ───────────────────────────────────────────────────────────────────
+@auth_bp.route("/api/auth/status")
+def status():
+    """What React needs to decide which page to show. Always 200."""
+    user = current_user()
+    if user:
+        return jsonify({
+            "authenticated": True,
+            "user": {"name": user["name"], "email": user["email"],
+                     "expires_at": user["expires_at"]},
+            "denied": None,
+        })
+    return jsonify({
+        "authenticated": False,
+        "user": None,
+        # Set only right after a refused sign-in, so the Access denied page can
+        # say which account was refused.
+        "denied": session.get("denied"),
+    })
+
+
+@auth_bp.route("/api/me")
+def me():
+    user = current_user()  # guard guarantees a user here
+    return jsonify({"name": user["name"], "email": user["email"], "expires_at": user["expires_at"]})
+
+
+@auth_bp.route("/auth/signin")
+def signin():
+    session.clear()
+    flow = _msal_app().initiate_auth_code_flow(
+        scopes=SCOPES,
+        redirect_uri=_redirect_uri(),
+        # Always offer the account picker so a refused user can pick another account.
+        prompt="select_account",
+    )
+    session["auth_flow"] = flow
+    session["auth_next"] = _safe_next(request.args.get("next"))
+    return redirect(flow["auth_uri"])
+
+
+@auth_bp.route("/auth/callback")
+def callback():
+    flow = session.pop("auth_flow", None)
+    next_url = session.pop("auth_next", "/")
+
+    if not flow:
+        return redirect(_frontend(LOGIN_ROUTE, error="expired"))
+
+    if "error" in request.args:
+        _log("signin_error", error=request.args.get("error"),
+             description=request.args.get("error_description", "")[:200])
+        code = "cancelled" if request.args.get("error") == "access_denied" else "failed"
+        return redirect(_frontend(LOGIN_ROUTE, error=code))
+
+    try:
+        result = _msal_app().acquire_token_by_auth_code_flow(flow, request.args.to_dict())
+    except ValueError as exc:  # state mismatch / replayed callback
+        _log("state_mismatch", error=str(exc))
+        return redirect(_frontend(LOGIN_ROUTE, error="expired"))
+
+    if "error" in result:
+        _log("token_error", error=result.get("error"),
+             description=str(result.get("error_description", ""))[:300])
+        return redirect(_frontend(LOGIN_ROUTE, error="failed"))
+
+    claims = result.get("id_token_claims") or {}
+    email = _claims_email(claims)
+    name = claims.get("name") or email
+
+    if str(claims.get("tid", "")).lower() != AAD_TENANT_ID.lower():
+        _log("wrong_tenant", tid=claims.get("tid"), user=email)
+        return _deny(email, name, "group")
+
+    try:
+        member = _is_member(claims, result.get("access_token"))
+    except MembershipCheckError as exc:
+        _log("membership_check_failed", user=email, error=str(exc))
+        return _deny(email, name, "unverified")
+
+    if not member:
+        _log("denied_not_in_group", user=email, oid=claims.get("oid"))
+        return _deny(email, name, "group")
+
+    session.clear()  # fresh session after login (no fixation)
+    session.permanent = True
+    session["user"] = {
+        "oid": claims.get("oid"),
+        "name": name,
+        "email": email,
+        "signed_in_at": _now().isoformat(),
+        "expires_at": (_now() + timedelta(hours=AAD_SESSION_HOURS)).isoformat(),
+    }
+    _log("signin_ok", user=email, oid=claims.get("oid"))
+    return redirect(_frontend(_safe_next(next_url)))
+
+
+def _deny(email: str, name: str, reason: str):
+    # No user in the session: only enough for the page to name the account.
+    session.clear()
+    session["denied"] = {"email": email, "name": name, "reason": reason}
+    return redirect(_frontend(DENIED_ROUTE))
+
+
+@auth_bp.route("/auth/logout")
+def logout():
+    user = current_user()
+    if user:
+        _log("signout", user=user.get("email"))
+    session.clear()
+    # End the Microsoft session too, or "Sign in" would silently reuse it.
+    if FRONTEND_URL:
+        post_logout = _frontend(LOGIN_ROUTE, signed_out=1)
+    elif AAD_REDIRECT_URI:
+        base = AAD_REDIRECT_URI.rsplit("/auth/callback", 1)[0]
+        post_logout = f"{base}{LOGIN_ROUTE}?signed_out=1"
+    else:
+        post_logout = url_for("auth.signin", _external=True).replace("/auth/signin", f"{LOGIN_ROUTE}?signed_out=1")
+    return redirect(f"{AUTHORITY}/oauth2/v2.0/logout?" + urlencode({"post_logout_redirect_uri": post_logout}))

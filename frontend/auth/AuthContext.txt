@@ -1,0 +1,66 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { AUTH_EXPIRED_EVENT, BASE_URL, signInUrl, signOutUrl } from "../config";
+
+// status: "loading" | "authenticated" | "anonymous" | "error"
+const AuthContext = createContext(null);
+
+export function AuthProvider({ children }) {
+  const [state, setState] = useState({
+    status: "loading",
+    user: null,
+    denied: null,        // { email, name, reason } right after a refused sign-in
+    sessionExpired: false,
+    error: null,
+  });
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await fetch(`${BASE_URL}/auth/status`, {
+        credentials: "include",
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`Status check failed (${res.status})`);
+      const data = await res.json();
+      setState({
+        status: data.authenticated ? "authenticated" : "anonymous",
+        user: data.user,
+        denied: data.denied,
+        sessionExpired: false,
+        error: null,
+      });
+    } catch (e) {
+      setState((s) => ({ ...s, status: "error", error: e.message }));
+    }
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  // Any API call that comes back 401 means the session ended (expired, or the
+  // user signed out in another tab). Drop to anonymous; RequireAuth then sends
+  // the user to /login with a "session expired" message.
+  useEffect(() => {
+    const onExpired = () =>
+      setState((s) => (s.status === "authenticated"
+        ? { ...s, status: "anonymous", user: null, sessionExpired: true }
+        : s));
+    window.addEventListener(AUTH_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
+  }, []);
+
+  // Full-page navigations on purpose: sign-in and sign-out go to Microsoft.
+  const signIn = useCallback((next) => window.location.assign(signInUrl(next)), []);
+  const signOut = useCallback(() => window.location.assign(signOutUrl()), []);
+
+  const value = useMemo(
+    () => ({ ...state, refresh, signIn, signOut }),
+    [state, refresh, signIn, signOut]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error("useAuth must be used inside <AuthProvider>");
+  return ctx;
+}

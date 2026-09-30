@@ -1,0 +1,46 @@
+import { Navigate, useLocation } from "react-router-dom";
+import { Loader2 } from "lucide-react";
+import { useAuth } from "./AuthContext";
+import AuthLayout from "./AuthLayout";
+
+export const FullPageLoader = ({ label = "Checking your sign-in…" }) => (
+  <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-3">
+    <Loader2 size={28} className="animate-spin text-blue-600" />
+    <p className="text-sm text-slate-500">{label}</p>
+  </div>
+);
+
+// Wraps every page that needs a signed-in, group-verified user.
+// The server enforces this too (every /api route returns 401 without a session);
+// this only decides which screen to show.
+export default function RequireAuth({ children }) {
+  const { status, sessionExpired, error, refresh } = useAuth();
+  const location = useLocation();
+
+  if (status === "loading") return <FullPageLoader />;
+
+  if (status === "error") {
+    return (
+      <AuthLayout>
+        <h1 className="text-xl font-bold text-slate-900 mb-2">Can't reach the server</h1>
+        <p className="text-sm text-slate-500 mb-6">{error}. Check your connection and try again.</p>
+        <button onClick={refresh}
+          className="w-full px-5 py-3 rounded-xl font-semibold text-sm text-white shadow-md
+            bg-gradient-to-br from-blue-600 to-indigo-600 hover:shadow-lg transition-all">
+          Try again
+        </button>
+      </AuthLayout>
+    );
+  }
+
+  if (status !== "authenticated") {
+    const next = location.pathname + location.search;
+    const params = new URLSearchParams();
+    if (next && next !== "/") params.set("next", next);
+    if (sessionExpired) params.set("error", "session");
+    const qs = params.toString();
+    return <Navigate to={`/login${qs ? `?${qs}` : ""}`} replace />;
+  }
+
+  return children;
+}

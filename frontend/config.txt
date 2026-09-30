@@ -1,0 +1,23 @@
+// ─────────────────────────────────────────────
+// Shared configuration
+// ─────────────────────────────────────────────
+// Moved here from HomeScreen so the sign-in pages use the same settings.
+
+export const BASE_URL =
+  process.env.REACT_APP_ENV === "UAT"
+    ? process.env.REACT_APP_BASE_URL_UAT
+    : process.env.REACT_APP_BASE_URL_DEV;
+
+// The Flask app that runs the Microsoft handshake (/auth/signin, /auth/logout).
+// Defaults to BASE_URL without its /api suffix, which is right whenever the API
+// and the handshake live on the same App Service (they do).
+export const AUTH_ORIGIN =
+  process.env.REACT_APP_AUTH_ORIGIN || (BASE_URL || "").replace(/\/api\/?$/, "");
+
+export const signInUrl = (next) =>
+  `${AUTH_ORIGIN}/auth/signin${next && next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`;
+
+export const signOutUrl = () => `${AUTH_ORIGIN}/auth/logout`;
+
+// Fired by any API call that gets a 401, so the app can return to /login.
+export const AUTH_EXPIRED_EVENT = "auth:expired";

@@ -1,0 +1,27 @@
+// Shared frame for the Login and Access denied pages: same header as the app,
+// one centred card.
+export default function AuthLayout({ children }) {
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col">
+      <header className="bg-white border-b border-slate-200 shadow-sm">
+        <div className="max-w-6xl mx-auto flex items-center gap-3 h-16 px-6">
+          <img src="/HSBC_MASTERBRAND_LOGO_RGB.png" alt="HSBC" style={{ height: 44 }} />
+          <div className="h-7 w-px bg-slate-200" />
+          <span className="text-sm font-semibold text-slate-600 tracking-wide">
+            DOT Intelligence Platform
+          </span>
+        </div>
+      </header>
+
+      <main className="flex-1 flex items-center justify-center px-4 py-10">
+        <div className="w-full max-w-md bg-white rounded-2xl shadow-sm border border-slate-200 p-8">
+          {children}
+        </div>
+      </main>
+
+      <footer className="text-center text-xs text-slate-400 py-4">
+        Authorised users only. Access is monitored.
+      </footer>
+    </div>
+  );
+}

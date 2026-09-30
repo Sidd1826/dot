@@ -19,6 +19,7 @@ from azure_utils import (
     list_source_files,
     run_matchoff,
 )
+from auth import current_user_email
 from crypto_utils import decrypt_data, encrypt_data
 from FRI import fetch_and_decrypt_all, fri_auth, fri_count
 from jobs import get_job, start_job
@@ -643,7 +644,9 @@ def route_atr_defaults_save():
         if case_type not in atr_service.CASE_TYPES:
             raise ValueError("case_type must be open or cleared")
         saved = atr_service.save_defaults(
-            module, segment, req, updated_by=req.get("updated_by"), case_type=case_type
+            module, segment, req,
+            # Who made the change comes from the verified sign-in, never the body.
+            updated_by=current_user_email(), case_type=case_type
         )
         return jsonify({"saved": saved})
     except PermissionError as e:

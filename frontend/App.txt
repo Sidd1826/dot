@@ -1,0 +1,25 @@
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+import { AuthProvider } from "./auth/AuthContext";
+import RequireAuth from "./auth/RequireAuth";
+import LoginPage from "./pages/LoginPage";
+import AccessDeniedPage from "./pages/AccessDeniedPage";
+import HomeScreen from "./HomeScreen";
+
+// Routes
+//   /login           Sign in page (public)
+//   /access-denied   "You are not a valid user" (public)
+//   /                The app. Only for signed-in members of the AD group.
+export default function App() {
+  return (
+    <BrowserRouter>
+      <AuthProvider>
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/access-denied" element={<AccessDeniedPage />} />
+          <Route path="/" element={<RequireAuth><HomeScreen /></RequireAuth>} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </AuthProvider>
+    </BrowserRouter>
+  );
+}
