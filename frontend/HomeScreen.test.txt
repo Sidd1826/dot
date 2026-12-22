@@ -1,0 +1,114 @@
+// Entra ID sign-in gate: only signed-in members of the configured group see the app.
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+const GROUP = "AAAAAAAA-0000-0000-0000-000000000001";
+const ACCOUNT = { homeAccountId: "u1", username: "user@corp.example", name: "Test User" };
+
+const mockState = { accounts: [], inProgress: "none", callbacks: [] };
+const mockInstance = {
+  addEventCallback: jest.fn((cb) => { mockState.callbacks.push(cb); return "cb"; }),
+  removeEventCallback: jest.fn(),
+  setActiveAccount: jest.fn(),
+  getActiveAccount: () => null,
+  getAccount: () => ACCOUNT,
+  loginRedirect: jest.fn(() => Promise.resolve()),
+  logoutRedirect: jest.fn(() => Promise.resolve()),
+  acquireTokenSilent: jest.fn(() => Promise.resolve({ accessToken: "graph-token" })),
+  acquireTokenRedirect: jest.fn(() => Promise.resolve()),
+};
+
+jest.mock("@azure/msal-browser", () => ({
+  PublicClientApplication: jest.fn(() => mockInstance),
+  EventType: { LOGIN_SUCCESS: "login_success", ACQUIRE_TOKEN_FAILURE: "token_failure" },
+  InteractionStatus: { None: "none" },
+  InteractionType: { Redirect: "redirect" },
+  InteractionRequiredAuthError: class InteractionRequiredAuthError extends Error {},
+}));
+jest.mock("@azure/msal-react", () => ({
+  MsalProvider: ({ children }) => children,
+  useMsal: () => ({ instance: mockInstance, inProgress: mockState.inProgress, accounts: mockState.accounts }),
+}));
+
+let HomeScreen;
+let graph; // what Microsoft Graph answers to checkMemberGroups
+
+beforeAll(() => {
+  process.env.REACT_APP_AAD_CLIENT_ID = "client-id";
+  process.env.REACT_APP_AAD_TENANT_ID = "tenant-id";
+  process.env.REACT_APP_AAD_GROUP_ID = GROUP;
+  HomeScreen = require("./HomeScreen").default;
+});
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  Object.assign(mockState, { accounts: [], inProgress: "none", callbacks: [] });
+  graph = { ok: true, status: 200, value: [GROUP.toLowerCase()] };
+  global.fetch = jest.fn((url) => url.startsWith("https://graph.microsoft.com/")
+    ? Promise.resolve({ ok: graph.ok, status: graph.status, json: () => Promise.resolve({ value: graph.value }) })
+    : Promise.reject(new Error("backend not available in tests")));
+});
+
+const emit = (event) => act(() => mockState.callbacks.forEach((cb) => cb(event)));
+
+test("signed-out user sees only the sign-in page; sign-in starts on click", () => {
+  render(<HomeScreen />);
+  expect(screen.queryByRole("navigation")).toBeNull();
+  expect(mockInstance.loginRedirect).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Sign in with Microsoft" }));
+  expect(mockInstance.loginRedirect).toHaveBeenCalledWith({ scopes: ["User.Read"] });
+});
+
+test("group member gets the app and can sign out", async () => {
+  mockState.accounts = [ACCOUNT];
+  render(<HomeScreen />);
+  expect(await screen.findByRole("navigation")).toBeTruthy();
+  const [url, init] = global.fetch.mock.calls.find(([u]) => u.includes("checkMemberGroups"));
+  expect(url).toBe("https://graph.microsoft.com/v1.0/me/checkMemberGroups");
+  expect(JSON.parse(init.body)).toEqual({ groupIds: [GROUP] });
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(mockInstance.logoutRedirect).toHaveBeenCalledWith({ account: ACCOUNT });
+});
+
+test("signed-in non-member gets the access-denied page", async () => {
+  mockState.accounts = [ACCOUNT];
+  graph.value = [];
+  render(<HomeScreen />);
+  expect(await screen.findByText("Access denied")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toMatch(/contact your administrator/i);
+  expect(screen.queryByRole("navigation")).toBeNull();
+});
+
+test("failed group check never grants access, and can be retried", async () => {
+  mockState.accounts = [ACCOUNT];
+  graph = { ok: false, status: 503, value: undefined };
+  render(<HomeScreen />);
+  expect(await screen.findByText("We couldn't verify your access")).toBeTruthy();
+  expect(screen.queryByRole("navigation")).toBeNull();
+
+  graph = { ok: true, status: 200, value: [GROUP] };
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("navigation")).toBeTruthy();
+});
+
+test("token that needs interaction offers a fresh sign-in instead of access", async () => {
+  const { InteractionRequiredAuthError } = require("@azure/msal-browser");
+  mockState.accounts = [ACCOUNT];
+  mockInstance.acquireTokenSilent.mockRejectedValueOnce(new InteractionRequiredAuthError("expired"));
+  render(<HomeScreen />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
+  expect(mockInstance.acquireTokenRedirect).toHaveBeenCalled();
+  expect(screen.queryByRole("navigation")).toBeNull();
+});
+
+test("cancelled sign-in shows a recoverable error", () => {
+  render(<HomeScreen />);
+  emit({ eventType: "token_failure", interactionType: "redirect", error: { errorMessage: "access_denied: user cancelled" } });
+  expect(screen.getByRole("alert").textContent).toMatch(/cancelled or did not complete/);
+  expect(screen.getByRole("button", { name: "Sign in with Microsoft" })).toBeTruthy();
+});
+
+test("Entra blocking an unassigned user shows the access-denied page", () => {
+  render(<HomeScreen />);
+  emit({ eventType: "token_failure", interactionType: "redirect", error: { errorMessage: "AADSTS50105: not assigned" } });
+  expect(screen.getByText("Access denied")).toBeTruthy();
+});

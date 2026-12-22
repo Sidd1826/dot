@@ -4,8 +4,13 @@ import {
   CheckCircle, AlertCircle, X, Calendar, Loader2,
   Cloud, HardDrive, Shield, Upload, BarChart3, Clock,
   GitMerge, ChevronDown, ArrowRight, Search, Send,
-  Users, Filter, ListChecks, RotateCcw, CalendarClock,
+  Users, Filter, ListChecks, RotateCcw, CalendarClock, LogOut, Lock,
 } from "lucide-react";
+import {
+  PublicClientApplication, EventType, InteractionStatus, InteractionType,
+  InteractionRequiredAuthError,
+} from "@azure/msal-browser";
+import { MsalProvider, useMsal } from "@azure/msal-react";
 
 // ─────────────────────────────────────────────
 // CONFIG
@@ -14,6 +19,53 @@ const BASE_URL =
   process.env.REACT_APP_ENV === "UAT"
     ? process.env.REACT_APP_BASE_URL_UAT
     : process.env.REACT_APP_BASE_URL_DEV;
+
+// ─────────────────────────────────────────────
+// SIGN-IN (Microsoft Entra ID via MSAL, public client — no secrets here)
+// ─────────────────────────────────────────────
+const AAD = {
+  clientId:    process.env.REACT_APP_AAD_CLIENT_ID,
+  tenantId:    process.env.REACT_APP_AAD_TENANT_ID,
+  groupId:     process.env.REACT_APP_AAD_GROUP_ID,
+  redirectUri: process.env.REACT_APP_AAD_REDIRECT_URI || window.location.origin,
+};
+// User.Read is the least-privileged delegated permission for /me/checkMemberGroups
+const GRAPH_SCOPES = ["User.Read"];
+// Entra itself refused the sign-in because the user is not assigned to the app
+const NOT_ASSIGNED = "AADSTS50105";
+
+const msal = AAD.clientId && AAD.tenantId && AAD.groupId
+  ? new PublicClientApplication({
+      auth: {
+        clientId: AAD.clientId,
+        authority: `https://login.microsoftonline.com/${AAD.tenantId}`,
+        redirectUri: AAD.redirectUri,
+        postLogoutRedirectUri: AAD.redirectUri,
+      },
+      // tokens live only for this tab's session
+      cache: { cacheLocation: "sessionStorage" },
+    })
+  : null;
+
+msal?.addEventCallback((e) => {
+  if (e.eventType === EventType.LOGIN_SUCCESS && e.payload?.account) {
+    msal.setActiveAccount(e.payload.account);
+  }
+});
+
+// Asks Graph on every app load rather than trusting the token's `groups` claim:
+// transitive, always current, and immune to group overage (200+ groups).
+async function isAuthorizedMember(account) {
+  const { accessToken } = await msal.acquireTokenSilent({ scopes: GRAPH_SCOPES, account });
+  const res = await fetch("https://graph.microsoft.com/v1.0/me/checkMemberGroups", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ groupIds: [AAD.groupId] }),
+  });
+  if (!res.ok) throw new Error(`Microsoft Graph returned ${res.status}.`);
+  const { value } = await res.json();
+  return Array.isArray(value) && value.some((id) => id.toLowerCase() === AAD.groupId.toLowerCase());
+}
 
 const PAGE_SIZE = 10;
 
@@ -1825,7 +1877,17 @@ const TABS = [
   { key: "ATR",       label: "Reports" },
 ];
 
-const Header = ({ active, setActive }) => (
+const SignOutButton = ({ account }) => {
+  const { instance } = useMsal();
+  return (
+    <button onClick={() => instance.logoutRedirect({ account })}
+      className="flex items-center gap-1.5 text-sm font-semibold text-slate-500 hover:text-slate-700">
+      <LogOut size={16} aria-hidden="true" /> Sign out
+    </button>
+  );
+};
+
+const Header = ({ active, setActive, account }) => (
   <header className="bg-white border-b border-slate-200 sticky top-0 z-20 shadow-sm">
     <div className="max-w-6xl mx-auto flex items-center justify-between h-16 px-6">
       <div className="flex items-center gap-3">
@@ -1833,25 +1895,160 @@ const Header = ({ active, setActive }) => (
         <div className="h-7 w-px bg-slate-200" />
         <span className="text-sm font-semibold text-slate-600 tracking-wide">DOT Intelligence Platform</span>
       </div>
-      <nav className="flex gap-1 bg-slate-100 rounded-xl p-1">
-        {TABS.map(({ key, label }) => (
-          <button key={key} onClick={() => setActive(key)}
-            className={`px-5 py-1.5 rounded-lg text-sm font-semibold transition-all ${
-              active === key ? "bg-white shadow-sm text-blue-700" : "text-slate-500 hover:text-slate-700"
-            }`}>
-            {label}
-          </button>
-        ))}
-      </nav>
+      <div className="flex items-center gap-4">
+        <nav className="flex gap-1 bg-slate-100 rounded-xl p-1">
+          {TABS.map(({ key, label }) => (
+            <button key={key} onClick={() => setActive(key)}
+              className={`px-5 py-1.5 rounded-lg text-sm font-semibold transition-all ${
+                active === key ? "bg-white shadow-sm text-blue-700" : "text-slate-500 hover:text-slate-700"
+              }`}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <span className="text-xs text-slate-500 max-w-[160px] truncate">{account.name || account.username}</span>
+        <SignOutButton account={account} />
+      </div>
     </div>
   </header>
 );
 
+const AuthScreen = ({ title, children }) => (
+  <div className="min-h-screen bg-slate-50 flex items-center justify-center px-6">
+    <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-8 max-w-sm w-full text-center space-y-4">
+      <img src="/HSBC_MASTERBRAND_LOGO_RGB.png" alt="HSBC" style={{ height: 44 }} className="mx-auto" />
+      <h1 className="text-base font-semibold text-slate-700">{title}</h1>
+      {children}
+    </div>
+  </div>
+);
+
+const PrimaryButton = ({ onClick, children }) => (
+  <button onClick={onClick}
+    className="w-full px-5 py-2 rounded-lg bg-blue-700 text-white text-sm font-semibold hover:bg-blue-800">
+    {children}
+  </button>
+);
+
+const AccessDenied = ({ account }) => (
+  <AuthScreen title="Access denied">
+    <p role="alert" className="flex items-start gap-2 text-left text-sm text-slate-600">
+      <Lock size={16} className="shrink-0 mt-0.5 text-rose-600" aria-hidden="true" />
+      {account ? `${account.username} is` : "Your account is"} not authorised to use this application.
+      Contact your administrator to request access.
+    </p>
+    {account && <div className="flex justify-center"><SignOutButton account={account} /></div>}
+  </AuthScreen>
+);
+
+// Only a signed-in member of the configured Entra group gets past this.
+// Every other state — loading, signed out, denied, failed check — renders no app.
+function AuthGate() {
+  const { instance, inProgress, accounts } = useMsal();
+  const account = instance.getActiveAccount() || accounts[0];
+  const [loginError, setLoginError] = useState(null);
+  const [access, setAccess] = useState({ status: "checking" });
+
+  useEffect(() => {
+    const id = instance.addEventCallback((e) => {
+      // a failed or cancelled redirect sign-in (MSAL v5 has no LOGIN_FAILURE)
+      if (e.eventType === EventType.ACQUIRE_TOKEN_FAILURE && e.interactionType === InteractionType.Redirect) {
+        setLoginError(e.error?.errorMessage?.includes(NOT_ASSIGNED) ? "not_assigned" : "failed");
+      }
+    });
+    return () => id && instance.removeEventCallback(id);
+  }, [instance]);
+
+  const homeAccountId = account?.homeAccountId;
+  const checkAccess = useCallback(() => {
+    if (!homeAccountId) return;
+    setAccess({ status: "checking" });
+    isAuthorizedMember(instance.getAccount({ homeAccountId }))
+      .then((ok) => setAccess({ status: ok ? "granted" : "denied" }))
+      .catch((e) => setAccess({
+        status: "error",
+        reauth: e instanceof InteractionRequiredAuthError,
+        message: e instanceof InteractionRequiredAuthError ? "Your Microsoft session needs to be refreshed." : e.message,
+      }));
+  }, [instance, homeAccountId]);
+
+  useEffect(() => {
+    if (inProgress === InteractionStatus.None) checkAccess();
+  }, [checkAccess, inProgress]);
+
+  const signIn = () => {
+    setLoginError(null);
+    instance.loginRedirect({ scopes: GRAPH_SCOPES }).catch(() => setLoginError("failed"));
+  };
+
+  if (inProgress !== InteractionStatus.None) {
+    return (
+      <AuthScreen title="Signing you in…">
+        <Loader2 size={20} className="animate-spin mx-auto text-slate-400" aria-hidden="true" />
+      </AuthScreen>
+    );
+  }
+  if (loginError === "not_assigned") return <AccessDenied />;
+  if (!account) {
+    return (
+      <AuthScreen title="DOT Intelligence Platform">
+        <p className="text-sm text-slate-500">Sign in with your organisation account to continue.</p>
+        {loginError && (
+          <p role="alert" className="flex items-start gap-2 text-left text-sm text-rose-600">
+            <AlertCircle size={16} className="shrink-0 mt-0.5" aria-hidden="true" />
+            Sign-in was cancelled or did not complete. Please try again.
+          </p>
+        )}
+        <PrimaryButton onClick={signIn}>Sign in with Microsoft</PrimaryButton>
+      </AuthScreen>
+    );
+  }
+  if (access.status === "checking") {
+    return (
+      <AuthScreen title="Checking your access…">
+        <Loader2 size={20} className="animate-spin mx-auto text-slate-400" aria-hidden="true" />
+      </AuthScreen>
+    );
+  }
+  if (access.status === "denied") return <AccessDenied account={account} />;
+  if (access.status === "error") {
+    return (
+      <AuthScreen title="We couldn't verify your access">
+        <p role="alert" className="text-sm text-rose-600">{access.message}</p>
+        <PrimaryButton onClick={access.reauth
+          ? () => instance.acquireTokenRedirect({ scopes: GRAPH_SCOPES, account })
+          : checkAccess}>
+          {access.reauth ? "Sign in again" : "Try again"}
+        </PrimaryButton>
+        <div className="flex justify-center"><SignOutButton account={account} /></div>
+      </AuthScreen>
+    );
+  }
+  return <Shell account={account} />;
+}
+
 export default function HomeScreen() {
+  if (!msal) {
+    return (
+      <AuthScreen title="Sign-in is not configured">
+        <p role="alert" className="text-sm text-rose-600">
+          Set REACT_APP_AAD_CLIENT_ID, REACT_APP_AAD_TENANT_ID and REACT_APP_AAD_GROUP_ID.
+        </p>
+      </AuthScreen>
+    );
+  }
+  return (
+    <MsalProvider instance={msal}>
+      <AuthGate />
+    </MsalProvider>
+  );
+}
+
+function Shell({ account }) {
   const [active, setActive] = useState("FRI");
   return (
     <div className="min-h-screen bg-slate-50">
-      <Header active={active} setActive={setActive} />
+      <Header active={active} setActive={setActive} account={account} />
       <main className="max-w-6xl mx-auto px-6 py-8">
         {active === "FRI"       && <FRIModule />}
         {active === "MNRL"      && <MNRLModule />}

@@ -1,0 +1,86 @@
+{
+  "backend/FRI.txt": {
+    "mtime": 1784636401.4374304,
+    "seen": 1793280166.372119,
+    "ast_hash": "8491a57ff6ec349a902275d27ea3e821",
+    "semantic_hash": "8491a57ff6ec349a902275d27ea3e821"
+  },
+  "backend/MNRL.txt": {
+    "mtime": 1784633924.0541866,
+    "seen": 1793280166.372125,
+    "ast_hash": "ebdb5778c39a45eb23d8d99e753b0602",
+    "semantic_hash": "ebdb5778c39a45eb23d8d99e753b0602"
+  },
+  "backend/app.txt": {
+    "mtime": 1792150431.928593,
+    "seen": 1793280166.372129,
+    "ast_hash": "115ef9852c2b90b4ed5c110dfde79ad6",
+    "semantic_hash": "115ef9852c2b90b4ed5c110dfde79ad6"
+  },
+  "backend/atr.txt": {
+    "mtime": 1788021627.275029,
+    "seen": 1793280166.3721302,
+    "ast_hash": "5caaba37c73d9e1bfcc5a6d503c6774a",
+    "semantic_hash": "5caaba37c73d9e1bfcc5a6d503c6774a"
+  },
+  "backend/azure_utils.txt": {
+    "mtime": 1790751501.8366463,
+    "seen": 1793280166.372132,
+    "ast_hash": "8f83d5df126c5e50d4e2d711eec6e524",
+    "semantic_hash": "8f83d5df126c5e50d4e2d711eec6e524"
+  },
+  "backend/crypto_utils.txt": {
+    "mtime": 1784627950.5203316,
+    "seen": 1793280166.372133,
+    "ast_hash": "64e010866d17dd12c946048d4776388e",
+    "semantic_hash": "64e010866d17dd12c946048d4776388e"
+  },
+  "backend/jobs.txt": {
+    "mtime": 1784633489.6306498,
+    "seen": 1793280166.372134,
+    "ast_hash": "c031ad0b92527cb40d374b8e064d38e2",
+    "semantic_hash": "c031ad0b92527cb40d374b8e064d38e2"
+  },
+  "backend/master_store.txt": {
+    "mtime": 1790751501.837447,
+    "seen": 1793280166.372135,
+    "ast_hash": "14afa84de59181f0aef7a7af380e27c9",
+    "semantic_hash": "14afa84de59181f0aef7a7af380e27c9"
+  },
+  "backend/requirements.txt": {
+    "mtime": 1784634887.5688415,
+    "seen": 1793280166.3721359,
+    "ast_hash": "dbe52f8e086fd63ef7801c6f084b6bba",
+    "semantic_hash": "dbe52f8e086fd63ef7801c6f084b6bba"
+  },
+  "backend/routes.txt": {
+    "mtime": 1792150431.929179,
+    "seen": 1793280166.372138,
+    "ast_hash": "7add15cc3b608e773faf6698cca41740",
+    "semantic_hash": "7add15cc3b608e773faf6698cca41740"
+  },
+  "backend/schema.txt": {
+    "mtime": 1784897388.2201695,
+    "seen": 1793280166.372139,
+    "ast_hash": "00edbb28cc402201fbc20e6fa5602718",
+    "semantic_hash": "00edbb28cc402201fbc20e6fa5602718"
+  },
+  "backend/schemav2.txt": {
+    "mtime": 1786006464.1997514,
+    "seen": 1793280166.3721411,
+    "ast_hash": "13ff6123c5e48c893fe1f7f53af41ae7",
+    "semantic_hash": "13ff6123c5e48c893fe1f7f53af41ae7"
+  },
+  "backend/schemav3.txt": {
+    "mtime": 1790016993.5275266,
+    "seen": 1793280166.372142,
+    "ast_hash": "7ff1df3324d69eded150fb00ebdd18d1",
+    "semantic_hash": "7ff1df3324d69eded150fb00ebdd18d1"
+  },
+  "frontend/HomeScreen.txt": {
+    "mtime": 1792150431.930027,
+    "seen": 1793280166.372143,
+    "ast_hash": "3c5ce408b7641714d8543ebc86f9f2fe",
+    "semantic_hash": "3c5ce408b7641714d8543ebc86f9f2fe"
+  }
+}
