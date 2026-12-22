@@ -62,6 +62,10 @@ test("group member gets the app and can sign out", async () => {
   mockState.accounts = [ACCOUNT];
   render(<HomeScreen />);
   expect(await screen.findByRole("navigation")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "FRI" }).getAttribute("aria-current")).toBe("page");
+  fireEvent.click(screen.getByRole("button", { name: "Reports" }));
+  await act(() => new Promise((r) => setTimeout(r, 0)));  // let the tab's initial loads settle
+  expect(screen.getByRole("button", { name: "Reports" }).getAttribute("aria-current")).toBe("page");
   const [url, init] = global.fetch.mock.calls.find(([u]) => u.includes("checkMemberGroups"));
   expect(url).toBe("https://graph.microsoft.com/v1.0/me/checkMemberGroups");
   expect(JSON.parse(init.body)).toEqual({ groupIds: [GROUP] });
@@ -76,6 +80,8 @@ test("signed-in non-member gets the access-denied page", async () => {
   expect(await screen.findByText("Access denied")).toBeTruthy();
   expect(screen.getByRole("alert").textContent).toMatch(/contact your administrator/i);
   expect(screen.queryByRole("navigation")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /different account/ }));
+  expect(mockInstance.logoutRedirect).toHaveBeenCalledWith({ account: ACCOUNT });
 });
 
 test("failed group check never grants access, and can be retried", async () => {
@@ -103,7 +109,7 @@ test("token that needs interaction offers a fresh sign-in instead of access", as
 test("cancelled sign-in shows a recoverable error", () => {
   render(<HomeScreen />);
   emit({ eventType: "token_failure", interactionType: "redirect", error: { errorMessage: "access_denied: user cancelled" } });
-  expect(screen.getByRole("alert").textContent).toMatch(/cancelled or did not complete/);
+  expect(screen.getByRole("alert").textContent).toMatch(/didn't finish/);
   expect(screen.getByRole("button", { name: "Sign in with Microsoft" })).toBeTruthy();
 });
 
